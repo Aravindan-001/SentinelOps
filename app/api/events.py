@@ -1,22 +1,12 @@
-from collections.abc import Generator
-
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.core.database import SessionLocal
+from app.api.dependencies import get_db
 from app.models.event import Event
 from app.schemas.event import EventCreate, EventResponse
 
 router = APIRouter(prefix="/events", tags=["events"])
-
-
-def get_db() -> Generator[Session, None, None]:
-	db = SessionLocal()
-	try:
-		yield db
-	finally:
-		db.close()
 
 
 @router.post("", response_model=EventResponse, status_code=status.HTTP_201_CREATED)
