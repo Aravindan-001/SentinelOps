@@ -38,6 +38,7 @@ class IncidentResponse(BaseModel):
     status: IncidentStatus
     source: str
     rule_name: str
+    detection_rule_id: str | None = None
     created_at: datetime
     updated_at: datetime
 

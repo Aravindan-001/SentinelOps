@@ -24,6 +24,9 @@ class FakeSession:
     def add(self, event):
         self.event = event
 
+    def flush(self):
+        pass
+
     def commit(self):
         if self.commit_error:
             raise self.commit_error
@@ -40,8 +43,9 @@ class FakeSession:
 
 
 @pytest.fixture
-def client():
+def client(monkeypatch):
     session = FakeSession()
+    monkeypatch.setattr("app.api.events.evaluate_event", lambda _event, _db: [])
 
     def override_get_db():
         try:
@@ -93,6 +97,30 @@ def test_create_event_rolls_back_on_database_error(client):
     assert response.status_code == 500
     assert response.json()["detail"] == "Unable to save event."
     assert "credentials" not in response.text
+    assert session.rolled_back
+    assert session.closed
+
+
+def test_unexpected_detection_error_rolls_back_event(client, monkeypatch):
+    test_client, session = client
+
+    def fail_detection(_event, _db):
+        raise RuntimeError("unexpected internal failure")
+
+    monkeypatch.setattr("app.api.events.evaluate_event", fail_detection)
+    response = test_client.post(
+        "/api/v1/events",
+        json={
+            "source": "aws-cloudtrail",
+            "event_type": "ConsoleLogin",
+            "severity": "high",
+            "message": "Unexpected console login",
+        },
+    )
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Unable to save event."
+    assert "unexpected internal failure" not in response.text
     assert session.rolled_back
     assert session.closed
 

@@ -12,6 +12,9 @@ class Event(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     source: Mapped[str] = mapped_column(String(100), nullable=False)
     event_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    event_category: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    event_action: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    event_outcome: Mapped[str | None] = mapped_column(String(20), nullable=True)
     severity: Mapped[str] = mapped_column(String(20), nullable=False)
     message: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
