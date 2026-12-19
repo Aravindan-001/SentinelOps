@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Sequence
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.event import Event
@@ -46,8 +47,10 @@ FAILED_LOGIN_THRESHOLD_RULE = DetectionRule(
 DETECTION_RULES: tuple[DetectionRule, ...] = (FAILED_LOGIN_THRESHOLD_RULE,)
 
 
-def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+def normalize_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
 
 def evaluate_event(
@@ -55,18 +58,22 @@ def evaluate_event(
     db: Session,
     rules: Sequence[DetectionRule] | None = None,
 ) -> list[Incident]:
-    """Evaluate rules using Event.created_at as the ingestion-time timestamp."""
+    """Use each trigger's UTC timestamp as its window end, regardless of job order.
+
+    An older delayed job cannot pull in newer events; a later job can correlate
+    the complete window and active incidents only gain in-window events.
+    """
     if not event.event_category or not event.event_action or not event.event_outcome:
         return []
 
+    reference_time = normalize_utc(event.created_at)
     evaluated_rules = DETECTION_RULES if rules is None else rules
     created_incidents: list[Incident] = []
     for rule in evaluated_rules:
         if not rule.enabled or not rule.matches(event):
             continue
 
-        now = utc_now()
-        cutoff = now - timedelta(seconds=rule.time_window_seconds)
+        cutoff = reference_time - timedelta(seconds=rule.time_window_seconds)
         matching_events = (
             db.query(Event)
             .filter(
@@ -75,7 +82,7 @@ def evaluate_event(
                 Event.event_action == rule.event_action,
                 Event.event_outcome == rule.event_outcome,
                 Event.created_at >= cutoff,
-                Event.created_at <= now,
+                Event.created_at <= reference_time,
             )
             .order_by(Event.created_at.asc(), Event.id.asc())
             .all()
@@ -112,10 +119,32 @@ def evaluate_event(
             rule_name=rule.name,
             detection_rule_id=rule.rule_id,
             deduplication_key=event.source,
-            events=matching_events,
         )
-        db.add(incident)
-        db.flush()
-        created_incidents.append(incident)
+        try:
+            with db.begin_nested():
+                db.add(incident)
+                incident.events = matching_events
+                db.flush()
+        except IntegrityError:
+            active_incident = (
+                db.query(Incident)
+                .filter(
+                    Incident.detection_rule_id == rule.rule_id,
+                    Incident.deduplication_key == event.source,
+                    Incident.status.in_(ACTIVE_INCIDENT_STATUSES),
+                )
+                .with_for_update()
+                .first()
+            )
+            if active_incident is None:
+                raise
+            associated_event_ids = {associated.id for associated in active_incident.events}
+            active_incident.events.extend(
+                matching_event
+                for matching_event in matching_events
+                if matching_event.id not in associated_event_ids
+            )
+        else:
+            created_incidents.append(incident)
 
     return created_incidents

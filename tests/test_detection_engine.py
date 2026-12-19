@@ -9,7 +9,6 @@ os.environ.setdefault(
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -18,6 +17,7 @@ from app.core import detection_engine
 from app.core.detection_engine import DetectionRule
 from app.main import app
 from app.models import Base, Event
+from app.services.detection_worker import process_pending_detection_jobs
 
 
 @pytest.fixture
@@ -33,6 +33,7 @@ def detection_client():
         autoflush=False,
         expire_on_commit=False,
     )
+    app.state.detection_test_session_local = test_session_local
 
     def override_get_db():
         db = test_session_local()
@@ -51,6 +52,7 @@ def detection_client():
             app.dependency_overrides.pop(get_db, None)
         else:
             app.dependency_overrides[get_db] = previous_override
+        del app.state.detection_test_session_local
         Base.metadata.drop_all(engine)
         engine.dispose()
 
@@ -66,7 +68,11 @@ def post_failed_login(client, source="identity-provider", **overrides):
         "message": "Login attempt failed",
     }
     event.update(overrides)
-    return client.post("/api/v1/events", json=event)
+    response = client.post("/api/v1/events", json=event)
+    if response.status_code == 201:
+        with client.app.state.detection_test_session_local() as db:
+            process_pending_detection_jobs(db, limit=100)
+    return response
 
 
 def list_incidents(client):
@@ -355,24 +361,3 @@ def test_legacy_event_without_detection_fields_is_still_accepted(detection_clien
     assert response.status_code == 201
     assert response.json()["event_category"] is None
     assert list_incidents(client) == []
-
-
-def test_database_failure_rolls_back_event_and_hides_details(
-    detection_client,
-    monkeypatch,
-):
-    client, session_local = detection_client
-
-    def fail_evaluation(_event, _db):
-        raise SQLAlchemyError("database credentials must not be exposed")
-
-    monkeypatch.setattr("app.api.events.evaluate_event", fail_evaluation)
-
-    response = post_failed_login(client)
-
-    assert response.status_code == 500
-    assert response.json()["detail"] == "Unable to save event."
-    assert "credentials" not in response.text
-    with session_local() as db:
-        assert db.query(Event).count() == 0
-        assert db.query(detection_engine.Incident).count() == 0

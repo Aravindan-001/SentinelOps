@@ -4,7 +4,8 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_db
-from app.core.detection_engine import evaluate_event
+from app.core.detection_config import DETECTION_JOB_MAX_ATTEMPTS
+from app.models.detection_job import DetectionJob
 from app.models.event import Event
 from app.schemas.event import EventCreate, EventResponse
 
@@ -13,23 +14,25 @@ logger = logging.getLogger(__name__)
 
 
 @router.post("", response_model=EventResponse, status_code=status.HTTP_201_CREATED)
-def create_event(event_data: EventCreate, db: Session = Depends(get_db)) -> Event:
-	event = Event(**event_data.model_dump())
-	try:
-		db.add(event)
-		db.flush()
-		evaluate_event(event, db)
-		db.commit()
-		db.refresh(event)
-	except Exception:
-		logger.exception("Event creation or detection evaluation failed")
-		try:
-			db.rollback()
-		except Exception:
-			logger.exception("Event transaction rollback failed")
-		raise HTTPException(
-			status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-			detail="Unable to save event.",
-		) from None
+def create_event(event_data: EventCreate, db: Session = Depends(get_db)) -> EventResponse:
+    try:
+        with db.begin():
+            event = Event(**event_data.model_dump())
+            db.add(event)
+            db.flush()
+            db.add(
+                DetectionJob(
+                    event_id=event.id,
+                    status="pending",
+                    max_attempts=DETECTION_JOB_MAX_ATTEMPTS,
+                )
+            )
+            response = EventResponse.model_validate(event)
+    except Exception:
+        logger.exception("Event or detection job creation failed")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to save event.",
+        ) from None
 
-	return event
+    return response
