@@ -1,4 +1,5 @@
 import os
+from datetime import datetime, timedelta, timezone
 
 os.environ.setdefault(
     "DATABASE_URL",
@@ -168,3 +169,110 @@ def test_health_hides_database_error(client, monkeypatch):
         "database": "unavailable",
     }
     assert "credentials" not in response.text
+
+
+def test_list_events_paginates_newest_first_with_deterministic_ties(client):
+    test_client, session_local = client
+    timestamp = datetime.now(timezone.utc) - timedelta(minutes=5)
+    tied_events = [
+        Event(
+            source=f"source-{index}",
+            event_type="login",
+            severity="medium",
+            message=f"Tied event {index}",
+            created_at=timestamp,
+        )
+        for index in range(2)
+    ]
+    newest_event = Event(
+        source="newest-source",
+        event_type="login",
+        severity="high",
+        message="Newest event",
+        created_at=timestamp + timedelta(minutes=1),
+    )
+    with session_local() as db:
+        db.add_all([*tied_events, newest_event])
+        db.commit()
+        tied_ids = [event.id for event in tied_events]
+        newest_id = newest_event.id
+
+    response = test_client.get("/api/v1/events?skip=1&limit=2")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert [event["id"] for event in body] == [
+        max(tied_ids),
+        min(tied_ids),
+    ]
+    assert set(body[0]) == {
+        "id",
+        "source",
+        "event_type",
+        "event_category",
+        "event_action",
+        "event_outcome",
+        "severity",
+        "message",
+        "created_at",
+    }
+    assert newest_id not in {event["id"] for event in body}
+
+
+def test_list_events_rejects_invalid_pagination(client):
+    test_client, _ = client
+
+    assert test_client.get("/api/v1/events?skip=-1").status_code == 422
+    assert test_client.get("/api/v1/events?limit=0").status_code == 422
+    assert test_client.get("/api/v1/events?limit=101").status_code == 422
+
+
+def test_list_events_applies_optional_filters(client):
+    test_client, session_local = client
+    timestamp = datetime.now(timezone.utc)
+    event_values = [
+        ("service-a", "login", "high", "failure"),
+        ("service-a", "logout", "low", "success"),
+        ("service-b", "login", "high", "success"),
+        ("service-b", "logout", "medium", "failure"),
+    ]
+    with session_local() as db:
+        events = [
+            Event(
+                source=source,
+                event_type=event_type,
+                event_category="authentication",
+                event_action=event_type,
+                event_outcome=outcome,
+                severity=severity,
+                message=f"{source} {event_type}",
+                created_at=timestamp,
+            )
+            for source, event_type, severity, outcome in event_values
+        ]
+        db.add_all(events)
+        db.commit()
+        event_ids = [event.id for event in events]
+
+    filters = [
+        ("severity", "high", {event_ids[0], event_ids[2]}),
+        ("source", "service-a", {event_ids[0], event_ids[1]}),
+        ("event_type", "logout", {event_ids[1], event_ids[3]}),
+        ("event_outcome", "failure", {event_ids[0], event_ids[3]}),
+    ]
+    for name, value, expected_ids in filters:
+        response = test_client.get("/api/v1/events", params={name: value})
+        assert response.status_code == 200
+        assert {event["id"] for event in response.json()} == expected_ids
+
+    combined = test_client.get(
+        "/api/v1/events",
+        params={
+            "severity": "high",
+            "source": "service-a",
+            "event_type": "login",
+            "event_outcome": "failure",
+        },
+    )
+    assert combined.status_code == 200
+    assert [event["id"] for event in combined.json()] == [event_ids[0]]
