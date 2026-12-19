@@ -207,7 +207,12 @@ def test_retry_is_scheduled_with_exponential_backoff(worker_session, monkeypatch
     monkeypatch.setattr(detection_worker, "DETECTION_JOB_RETRY_BASE_SECONDS", 7)
     monkeypatch.setattr(detection_worker, "DETECTION_JOB_RETRY_MAX_SECONDS", 60)
     event = add_event(worker_session)
-    job = add_job(worker_session, event, max_attempts=4)
+    job = add_job(
+        worker_session,
+        event,
+        max_attempts=4,
+        available_at=fixed_now,
+    )
     claim = claim_next_detection_job(worker_session)
     assert claim is not None
 

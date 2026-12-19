@@ -2,7 +2,7 @@ import logging
 from datetime import date, datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import func
+from sqlalchemy import Date, cast, func, literal_column
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -71,7 +71,10 @@ def get_dashboard_summary(
         )
 
         if db.get_bind().dialect.name == "postgresql":
-            activity_day = func.date(func.timezone("UTC", Event.created_at))
+            activity_day = cast(
+                func.timezone(literal_column("'UTC'"), Event.created_at),
+                Date,
+            )
         else:
             activity_day = func.date(Event.created_at)
         activity_rows = (
