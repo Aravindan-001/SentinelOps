@@ -5,6 +5,7 @@ from threading import Barrier
 from uuid import uuid4
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import (
     create_engine,
     delete,
@@ -202,6 +203,224 @@ def pg_case(postgres_sessions):
     case = PostgresCase(postgres_sessions)
     yield case
     case.cleanup()
+
+
+@pytest.fixture
+def postgres_api_client(postgres_sessions, monkeypatch):
+    dedicated_url = os.environ.get("SENTINELOPS_TEST_DATABASE_URL")
+    assert dedicated_url
+    monkeypatch.setenv("DATABASE_URL", dedicated_url)
+
+    from app.api.dependencies import get_db
+    from app.main import app
+
+    previous_override = app.dependency_overrides.get(get_db)
+
+    def override_get_db():
+        db = postgres_sessions()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        with TestClient(app) as client:
+            yield client
+    finally:
+        if previous_override is None:
+            app.dependency_overrides.pop(get_db, None)
+        else:
+            app.dependency_overrides[get_db] = previous_override
+
+
+def _submit_failed_login(client, pg_case):
+    response = client.post(
+        "/api/v1/events",
+        json={
+            "source": pg_case.source,
+            "event_type": "authentication_event",
+            "event_category": "authentication",
+            "event_action": "login",
+            "event_outcome": "failure",
+            "severity": "medium",
+            "message": "PostgreSQL end-to-end failed login",
+        },
+    )
+    assert response.status_code == 201
+    event_id = response.json()["id"]
+    pg_case.event_ids.append(event_id)
+
+    with pg_case.sessions() as db:
+        saved_event = db.get(Event, event_id)
+        assert saved_event is not None
+        jobs = (
+            db.query(DetectionJob)
+            .filter(DetectionJob.event_id == event_id)
+            .all()
+        )
+        assert len(jobs) == 1
+        pg_case.job_ids.append(jobs[0].id)
+        assert jobs[0].status == "pending"
+        assert jobs[0].attempts == 0
+
+    return event_id
+
+
+def _process_pending_jobs(sessions, limit):
+    with sessions() as db:
+        return detection_worker.process_pending_detection_jobs(
+            db,
+            worker_id="event-to-incident-integration-worker",
+            limit=limit,
+        )
+
+
+def test_postgres_event_api_to_worker_creates_one_incident(
+    pg_case,
+    postgres_api_client,
+    postgres_sessions,
+):
+    event_ids = [
+        _submit_failed_login(postgres_api_client, pg_case)
+        for _ in range(10)
+    ]
+
+    with postgres_sessions() as db:
+        pending_jobs = (
+            db.query(DetectionJob)
+            .filter(DetectionJob.event_id.in_(event_ids))
+            .all()
+        )
+        assert len(pending_jobs) == 10
+        assert all(job.status == "pending" for job in pending_jobs)
+        persisted_events = (
+            db.query(Event)
+            .filter(Event.id.in_(event_ids))
+            .order_by(Event.created_at.asc(), Event.id.asc())
+            .all()
+        )
+        assert len(persisted_events) == 10
+        timestamps = [event.created_at for event in persisted_events]
+        assert timestamps[-1] - timestamps[0] <= timedelta(minutes=5)
+
+    assert _process_pending_jobs(postgres_sessions, limit=20) == 10
+
+    with postgres_sessions() as db:
+        completed_jobs = (
+            db.query(DetectionJob)
+            .filter(DetectionJob.event_id.in_(event_ids))
+            .all()
+        )
+        assert len(completed_jobs) == 10
+        assert all(job.status == "completed" for job in completed_jobs)
+
+        incidents = (
+            db.query(Incident)
+            .filter(
+                Incident.detection_rule_id == INCIDENT_RULE_ID,
+                Incident.deduplication_key == pg_case.source,
+                Incident.status.in_(("open", "acknowledged", "in_progress")),
+            )
+            .all()
+        )
+        assert len(incidents) == 1
+        incident = incidents[0]
+        assert incident.severity == "high"
+        assert {event.id for event in incident.events} == set(event_ids)
+        assert len(incident.events) == 10
+        incident_id = incident.id
+
+    associated_events = postgres_api_client.get(
+        f"/api/v1/incidents/{incident_id}/events"
+    )
+    assert associated_events.status_code == 200
+    assert {event["id"] for event in associated_events.json()} == set(event_ids)
+
+    assert _process_pending_jobs(postgres_sessions, limit=20) == 0
+    with postgres_sessions() as db:
+        active_incidents = (
+            db.query(Incident)
+            .filter(
+                Incident.detection_rule_id == INCIDENT_RULE_ID,
+                Incident.deduplication_key == pg_case.source,
+                Incident.status.in_(("open", "acknowledged", "in_progress")),
+            )
+            .all()
+        )
+        assert len(active_incidents) == 1
+        assert {event.id for event in active_incidents[0].events} == set(event_ids)
+
+
+def test_postgres_fewer_than_ten_api_events_create_no_incident(
+    pg_case,
+    postgres_api_client,
+    postgres_sessions,
+):
+    event_ids = [
+        _submit_failed_login(postgres_api_client, pg_case)
+        for _ in range(9)
+    ]
+
+    assert _process_pending_jobs(postgres_sessions, limit=20) == 9
+
+    with postgres_sessions() as db:
+        jobs = (
+            db.query(DetectionJob)
+            .filter(DetectionJob.event_id.in_(event_ids))
+            .all()
+        )
+        assert len(jobs) == 9
+        assert all(job.status == "completed" for job in jobs)
+        assert (
+            db.query(Incident)
+            .filter(
+                Incident.detection_rule_id == INCIDENT_RULE_ID,
+                Incident.deduplication_key == pg_case.source,
+            )
+            .count()
+            == 0
+        )
+
+
+def test_postgres_legacy_api_event_is_queued_and_processed(
+    pg_case,
+    postgres_api_client,
+    postgres_sessions,
+):
+    response = postgres_api_client.post(
+        "/api/v1/events",
+        json={
+            "source": pg_case.source,
+            "event_type": "legacy_event",
+            "severity": "low",
+            "message": "Legacy event without structured detection fields",
+        },
+    )
+    assert response.status_code == 201
+    event_id = response.json()["id"]
+    pg_case.event_ids.append(event_id)
+
+    with postgres_sessions() as db:
+        event = db.get(Event, event_id)
+        assert event is not None
+        assert event.event_category is None
+        assert event.event_action is None
+        assert event.event_outcome is None
+        job = db.query(DetectionJob).filter_by(event_id=event_id).one()
+        pg_case.job_ids.append(job.id)
+        assert job.status == "pending"
+
+    assert _process_pending_jobs(postgres_sessions, limit=10) == 1
+    with postgres_sessions() as db:
+        job = db.query(DetectionJob).filter_by(event_id=event_id).one()
+        assert job.status == "completed"
+        assert (
+            db.query(Incident)
+            .filter(Incident.deduplication_key == pg_case.source)
+            .count()
+            == 0
+        )
 
 
 def test_concurrent_workers_never_claim_the_same_job(pg_case):
